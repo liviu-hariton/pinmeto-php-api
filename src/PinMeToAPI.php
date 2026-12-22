@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LHDev\PinMeToAPI;
 
+use CURLFile;
 use Generator;
 use InvalidArgumentException;
 use JsonException;
@@ -28,6 +29,11 @@ class PinMeToAPI {
     private const CATEGORY_NETWORKS = [
         'google', 'facebook', 'apple', 'bing', 'foursquare', 'here', 'tomtom', 'overture'
     ];
+
+    /**
+     * A request is limited to about 6 MB and the image takes 33% more space in it, because it is Base64 encoded by PinMeTo
+     */
+    private const MAX_IMAGE_SIZE = 4718592;
 
     /**
      * The PinMeTo `App ID`
@@ -620,5 +626,105 @@ class PinMeToAPI {
             'from' => $from_date,
             'to' => $to_date,
         ]);
+    }
+
+    /**
+     * Upload an image for a location
+     *
+     * @param string $store_id
+     * @param string $image_path The path of a JPEG or PNG file
+     * @param array $networks The networks where the image is used. Only `GOOGLE` is available
+     * @param bool|null $auto_approve Set it to `false` to review the image in PinMeTo before it is published. By default, the
+     * account's setting is used
+     * @return array The IDs of the created media uploads are in the `ids` key
+     * @throws PinMeToException
+     */
+    public function uploadLocationImage(string $store_id, string $image_path, array $networks = ['GOOGLE'], ?bool $auto_approve = null): array
+    {
+        self::requireValue('Store ID', $store_id);
+
+        return $this->uploadImage(['locationImage', $store_id], $image_path, $networks, ['GOOGLE'], $auto_approve);
+    }
+
+    /**
+     * Upload an image and use it as the cover image for one or more locations
+     *
+     * @param array $store_ids The Store IDs of the locations that will use the image
+     * @param string $image_path The path of a JPEG or PNG file
+     * @param array $networks The networks where the image is used: `GOOGLE` and / or `FACEBOOK`
+     * @param bool|null $auto_approve Set it to `false` to review the image in PinMeTo before it is published. By default, the
+     * account's setting is used
+     * @return array The IDs of the created media uploads are in the `ids` key
+     * @throws PinMeToException
+     */
+    public function uploadCoverImage(array $store_ids, string $image_path, array $networks, ?bool $auto_approve = null): array
+    {
+        if(count($store_ids) === 0) {
+            throw new InvalidArgumentException("You need to provide at least one Store ID");
+        }
+
+        return $this->uploadImage(['coverImage'], $image_path, $networks, ['GOOGLE', 'FACEBOOK'], $auto_approve, ['storeIds' => $store_ids]);
+    }
+
+    /**
+     * Upload an image and use it as the profile image for one or more locations
+     *
+     * @param array $store_ids The Store IDs of the locations that will use the image
+     * @param string $image_path The path of a JPEG or PNG file
+     * @param array $networks The networks where the image is used: `GOOGLE` and / or `FACEBOOK`
+     * @param bool|null $auto_approve Set it to `false` to review the image in PinMeTo before it is published. By default, the
+     * account's setting is used
+     * @return array The IDs of the created media uploads are in the `ids` key
+     * @throws PinMeToException
+     */
+    public function uploadProfileImage(array $store_ids, string $image_path, array $networks, ?bool $auto_approve = null): array
+    {
+        if(count($store_ids) === 0) {
+            throw new InvalidArgumentException("You need to provide at least one Store ID");
+        }
+
+        return $this->uploadImage(['profileImage'], $image_path, $networks, ['GOOGLE', 'FACEBOOK'], $auto_approve, ['storeIds' => $store_ids]);
+    }
+
+    /**
+     * @throws PinMeToException
+     */
+    private function uploadImage(array $segments, string $image_path, array $networks, array $allowed_networks, ?bool $auto_approve, array $form = []): array
+    {
+        if(count($networks) === 0) {
+            throw new InvalidArgumentException("You need to provide at least one network");
+        }
+
+        foreach($networks as $network) {
+            self::requireOneOf('network', $network, $allowed_networks);
+        }
+
+        if(!is_file($image_path) || !is_readable($image_path)) {
+            throw new InvalidArgumentException("The image file does not exist or it can't be read");
+        }
+
+        if(filesize($image_path) > self::MAX_IMAGE_SIZE) {
+            throw new InvalidArgumentException("The image file is too large. The maximum size is 4.5 MB");
+        }
+
+        // Files that are not images trigger a notice
+        $type = @getimagesize($image_path)['mime'] ?? '';
+
+        if(!in_array($type, ['image/jpeg', 'image/png'], true)) {
+            throw new InvalidArgumentException("The image must be a JPEG or a PNG file");
+        }
+
+        $form += ['networks' => $networks];
+
+        if($auto_approve !== null) {
+            $form['autoApprove'] = $auto_approve;
+        }
+
+        $form = array_map(self::formatValue(...), $form);
+        $form['image'] = new CURLFile($image_path, $type, basename($image_path));
+
+        // The PinMeTo documentation describes `autoApprove` both as a form field and as a query parameter. It is sent in both
+        // places, because an image could be published without a review if the value is missed
+        return $this->call('POST', $this->url('media', 'media/v1', ...$segments), ['autoApprove' => $auto_approve], null, $form);
     }
 }
