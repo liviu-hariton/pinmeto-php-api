@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LHDev\PinMeToAPI;
 
+use Generator;
 use InvalidArgumentException;
 use JsonException;
 
@@ -356,6 +357,101 @@ class PinMeToAPI {
         if(!in_array($value, $allowed, true)) {
             throw new InvalidArgumentException("The provided ".$name." is not valid. Possible values: `".implode('`, `', $allowed)."`");
         }
+    }
+
+    /**
+     * Get the available locations, one page at a time
+     *
+     * @param array $parameters (optional) Possible keys:<br>
+     * `page` - The page to get, starting from 1<br>
+     * `pageSize` - Number of locations that should be returned (default: 100)<br>
+     * `fields` - The fields to return for each location, as an array or as a comma separated list (default: all of them)<br>
+     * `useLegacyDescription` - Set it to `true` to also get the `description` field from the V2 API
+     *
+     * @return array The locations are in the `data` key and the pages details are in the `paging` key
+     * @throws PinMeToException
+     */
+    public function getLocations(array $parameters = []): array
+    {
+        // The API ignores the V2 parameters, so a pagination loop that still uses them would never end
+        $removed = array_intersect(['pagesize', 'next', 'before'], array_keys($parameters));
+
+        if(count($removed) > 0) {
+            throw new InvalidArgumentException("The `".implode('`, `', $removed)."` parameters are no longer available. Use `page` and `pageSize`");
+        }
+
+        return $this->call('GET', $this->url('locations', 'v4', 'locations'), $parameters);
+    }
+
+    /**
+     * Go through all the available locations. The next page is only requested when it's needed
+     *
+     * @param array $parameters (optional) The same keys as for `getLocations()`
+     * @return Generator<int, array>
+     * @throws PinMeToException
+     */
+    public function iterateLocations(array $parameters = []): Generator
+    {
+        $page = (int)($parameters['page'] ?? 1);
+
+        do {
+            $result = $this->getLocations(['page' => $page] + $parameters);
+
+            foreach($result['data'] ?? [] as $location) {
+                yield $location;
+            }
+        } while($page++ < ($result['paging']['totalPages'] ?? 0));
+    }
+
+    /**
+     * Get the details for a specific location
+     *
+     * @param string $store_id
+     * @param bool $use_legacy_description Also get the `description` field from the V2 API
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getLocation(string $store_id, bool $use_legacy_description = false): array
+    {
+        self::requireValue('Store ID', $store_id);
+
+        return $this->call('GET', $this->url('locations', 'v4', 'locations', $store_id), [
+            'useLegacyDescription' => $use_legacy_description ?: null,
+        ]);
+    }
+
+    /**
+     * Create a new location
+     *
+     * @param array $parameters The location's data. The `storeId` key is required
+     * @param bool $upsert Update the location if it already exists
+     * @param bool|null $publish Publish the changes to the connected networks. By default, the account's setting is used
+     * @return array
+     * @throws PinMeToException
+     */
+    public function createLocation(array $parameters, bool $upsert = false, ?bool $publish = null): array
+    {
+        return $this->call('POST', $this->url('locations', 'v4', 'locations'), [
+            'upsert' => $upsert ?: null,
+            'publish' => $publish,
+        ], $parameters);
+    }
+
+    /**
+     * Update an existing location. Only the provided fields are changed. The `address` and `location` changes must be reviewed
+     * in PinMeTo before they are applied. Until then, they are available in the `pendingChanges` key
+     *
+     * @param string $store_id
+     * @param array $parameters The fields to change
+     * @param bool|null $publish Publish the changes to the connected networks. By default, the account's setting is used
+     * @return array
+     * @throws PinMeToException
+     */
+    public function updateLocation(string $store_id, array $parameters, ?bool $publish = null): array
+    {
+        self::requireValue('Store ID', $store_id);
+
+        return $this->call('PATCH', $this->url('locations', 'v4', 'locations', $store_id), ['publish' => $publish], $parameters);
     }
 
     /**
