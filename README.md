@@ -2,6 +2,9 @@
 
 PinMeToAPI is a PHP library that provides convenient access to the [PinMeTo](https://www.pinmeto.com/) API, allowing users to interact with PinMeTo's locations data and metrics.
 
+> [!IMPORTANT]
+> **This library is not tested against a real PinMeTo account.** I don't have access to one. The automated tests use simulated API responses, and the requests were compared with the API specifications that PinMeTo publishes, but the real API can behave differently. Please check it with your own account before you use it in production, and [open an issue](https://github.com/liviu-hariton/pinmeto-php-api/issues) if something doesn't work.
+
 ## Overview
 Integration with PinMeTo offers the ability to fetch information and send updates through PinMeTo API for:
 
@@ -366,8 +369,10 @@ This library is licensed under the MIT License. See the [LICENSE.md](LICENSE.md)
 * [Media API v1](https://api.pinmeto.com/documentation/media/v1/)
 * [Overview and authentication](https://github.com/PinMeTo/documentation)
 
+The [Insights API v2](https://github.com/PinMeTo/documentation/blob/master/docs/insights-v2.md) (GraphQL, for reviews) is not covered, because its schema is only available to PinMeTo accounts.
+
 ## Disclaimer
-I am not affiliated with PinMeTo, but I am a developer who sees the value of their location services and wanted to create tools to simplify integration for the PHP community.
+I am not affiliated with PinMeTo and I don't have access to a PinMeTo account, so the code is not tested against the real API. I am a developer who sees the value of their location services and wanted to create tools to simplify integration for the PHP community.
 
 While this library facilitate integration with PinMeTo's location services API, it is a separate entity maintained and supported by me. Any issues, questions, or inquiries related to these library should be directed to me and not to PinMeTo.
 
