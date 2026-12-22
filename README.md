@@ -6,9 +6,12 @@ PinMeToAPI is a PHP library that provides convenient access to the [PinMeTo](htt
 Integration with PinMeTo offers the ability to fetch information and send updates through PinMeTo API for:
 
 * Locations
-* Insights (Google&trade; and Facebook&trade;)
+* Insights (Google&trade;, Facebook&trade; and Apple&trade;)
 * Keywords (Google&trade;)
-* Reviews (Google&trade; and Facebook&trade;)
+* Ratings (Google&trade; and Facebook&trade;)
+* Images
+
+It uses the Locations API v4, the Insights API v4 (v3 for the keywords and the ratings) and the Media API v1. If you are using a `0.x` version, please read the [upgrade guide](UPGRADE.md).
 
 ## Table Of Content
 * [Requirements](#requirements)
@@ -22,6 +25,8 @@ Integration with PinMeTo offers the ability to fetch information and send update
   * [Get locations Google keywords](#google-keywords)
   * [Get locations ratings](#ratings)
   * [Get network categories](#network-categories)
+  * [Get labels, countries and service areas](#labels-countries-and-service-areas)
+  * [Upload images](#images)
 * [Response](#response)
   * [Error handling](#error-handling)
 * [Access token cache](#access-token-cache)
@@ -34,7 +39,7 @@ Integration with PinMeTo offers the ability to fetch information and send update
 ## Requirements
 
 * a [PinMeTo](https://www.pinmeto.com/login) user account with API access enabled
-* PHP >= 8.0
+* PHP >= 8.2
 * PinMeToAPI uses curl extension for handling HTTP calls. So you need to have the [curl](https://www.php.net/manual/en/book.curl.php) extension installed and enabled with PHP.
 * [json](https://secure.php.net/manual/en/book.json.php) support enabled with PHP
 
@@ -46,12 +51,18 @@ You can install the PinMeToAPI PHP library via Composer. Run the following comma
 composer require liviu-hariton/pinmeto-php-api
 ```
 
+Until the final v1.0.0 version is released, use the beta version:
+
+```bash
+composer require liviu-hariton/pinmeto-php-api:^1.0@beta
+```
+
 or add the following to your composer.json file
 
 ```json
 {
   "require": {
-    "liviu-hariton/pinmeto-php-api": "^0.2.1"
+    "liviu-hariton/pinmeto-php-api": "^1.0@beta"
   }
 }
 ```
@@ -79,40 +90,45 @@ $pinmeto = new LHDev\PinMeToAPI\PinMeToAPI([
     'mode' => 'test' // or 'live' for production
 ]);
 ```
+The access token is requested by the first API call, so wrong credentials are only reported at that point.
+
 Once initialized, you can use various methods provided by the PinMeToAPI class to interact with the PinMeTo API.
 
 ### Get all available locations
 
 ```php
-$locations = $pinmeto->getLocations();
+foreach($pinmeto->iterateLocations() as $location) {
+    echo $location['storeId'];
+}
 ```
 
-Optionally, you can also pass an array of parameters
+The locations are requested one page at a time, only when they are needed. You can also get a specific page:
 
 ```php
-$parameters = [
-    'pagesize' => '2', // Number of locations that the request returns, default 100, max 250
-    'next' => '569652a91151474860f5e173', // (string) Id of starting point to next page
-    'before' => '569649b49c5ec8685e11175e', // (string) Id of starting point to previous page
-];
+$result = $pinmeto->getLocations([
+    'page' => 1, // The page to get, starting from 1
+    'pageSize' => 50, // Number of locations that the request returns, default 100
+    'fields' => ['storeId', 'name', 'address'], // The fields to return for each location, default all
+]);
 
-$locations = $pinmeto->getLocations($parameters);
+$locations = $result['data'];
+$total_pages = $result['paging']['totalPages'];
 ```
+
+Both methods accept the same parameters.
 
 ### Get a specific location
 
 ```php
-$store_id = 8;
-
-$location = $pinmeto->getLocation($store_id);
+$location = $pinmeto->getLocation('8');
 ```
 
 ### Create a new location
 
 ```php
 $parameters = [
+    'storeId' => 'your_store_id', // required
     'name' => 'Your store name',
-    'storeId' => 'your_store_id',
     'address' => [
         'street' => 'Store address',
         'zip' => 'Zipcode',
@@ -128,18 +144,18 @@ $parameters = [
 $pinmeto->createLocation($parameters);
 ```
 
-You can also use the "Upsert" option by passing an additional parameter
+You can also use the "Upsert" option, to update the location if it already exists
 
 ```php
-$pinmeto->createLocation($parameters, true);
+$pinmeto->createLocation($parameters, upsert: true);
 ```
 
 ### Update an existing location
 
-```php
-$store_id = 8;
+Only the fields that you send are changed.
 
-$parameters = [
+```php
+$pinmeto->updateLocation('8', [
     'name' => 'The new store name',
     'address' => [
         'street' => 'The new store address',
@@ -147,23 +163,26 @@ $parameters = [
         'city' => 'In some other city',
         'country' => 'In some other country',
     ],
-];
+]);
+```
 
-$pinmeto->updateLocation($store_id, $parameters);
+The `address` and `location` changes of an existing location must be reviewed in PinMeTo before they are applied. Until then, you can find them in the `pendingChanges` key of the location. The other fields are changed immediately.
+
+By default, your PinMeTo account settings decide if the changes are published to the connected networks. Pass `publish: false` to `createLocation()` or `updateLocation()` to review them first:
+
+```php
+$pinmeto->updateLocation('8', ['name' => 'The new store name'], publish: false);
 ```
 
 ### Metrics
 
-Get the Google&trade; or Facebook&trade; metrics data for all locations
+Get the Google&trade;, Facebook&trade; or Apple&trade; metrics data for all locations
 
 ```php
 $metrics = $pinmeto->getMetrics(
-    source: 'google', // the source can be either `facebook` or `google`
+    source: 'google', // the source can be `google`, `facebook` or `apple`
     from_date: '2024-01-01', // the format is `YYYY-MM-DD`
-    to_date: '2024-03-31', // the format is `YYYY-MM-DD`
-    fields: [
-        'businessImpressionsDesktopMaps', 'businessImpressionsDesktopSearch'
-    ] // All available fields are described here https://api.pinmeto.com/documentation/v3/
+    to_date: '2024-03-31' // the format is `YYYY-MM-DD`
 );
 ```
 
@@ -171,10 +190,19 @@ or for a specific location by passing the Store ID
 
 ```php
 $metrics = $pinmeto->getMetrics(
-    source: 'facebook', // the source can be either `facebook` or `google`
-    from_date: '2024-01-01', // the format is `YYYY-MM-DD`
-    to_date: '2024-03-31', // the format is `YYYY-MM-DD`
-    store_id: 8
+    source: 'apple',
+    from_date: '2024-01-01',
+    to_date: '2024-03-31',
+    store_id: '8'
+);
+```
+
+or for all the Facebook&trade; brand pages
+
+```php
+$metrics = $pinmeto->getBrandPagesMetrics(
+    from_date: '2024-01-01',
+    to_date: '2024-03-31'
 );
 ```
 
@@ -195,7 +223,7 @@ or for a specific location by passing the Store ID
 $keywords = $pinmeto->getKeywords(
     from_date: '2024-01', // the format is `YYYY-MM`
     to_date: '2024-03', // the format is `YYYY-MM`
-    store_id: 8
+    store_id: '8'
 );
 ```
 
@@ -218,59 +246,86 @@ $ratings = $pinmeto->getRatings(
     source: 'facebook', // the source can be either `facebook` or `google`
     from_date: '2024-01-01', // the format is `YYYY-MM-DD`
     to_date: '2024-03-31', // the format is `YYYY-MM-DD`
-    store_id: 8
+    store_id: '8'
 );
 ```
 
 ### Network categories
 
-Get the list of categories per network. The available networks are `google` or `apple` or `facebook` or `bing`
+Get the list of categories per network. The available networks are `google`, `facebook`, `apple`, `bing`, `foursquare`, `here`, `tomtom` and `overture`
 
 ```php
-$category_networks = $pinmeto->getNetworkCategories(
-    network: 'apple'
-);
+$categories = $pinmeto->getNetworkCategories('apple');
+```
+
+For a Google&trade; category you can also get the available attributes and services
+
+```php
+$attributes = $pinmeto->getGoogleAttributes('gcid:barber_shop');
+$services = $pinmeto->getGoogleServices('gcid:barber_shop');
+```
+
+### Labels, countries and service areas
+
+```php
+$labels = $pinmeto->getLabels();
+$countries = $pinmeto->getCountries();
+$states = $pinmeto->getStates('SE'); // the country name or its ISO code
+$areas = $pinmeto->getServiceAreas('Lund'); // search by name
+```
+
+### Images
+
+Upload an image for a location, or use an image as the cover or the profile image for one or more locations
+
+```php
+$pinmeto->uploadLocationImage('8', '/path/to/image.jpg');
+$pinmeto->uploadCoverImage(['8', '9'], '/path/to/cover.jpg', ['GOOGLE', 'FACEBOOK']);
+$pinmeto->uploadProfileImage(['8', '9'], '/path/to/profile.png', ['GOOGLE', 'FACEBOOK']);
+```
+
+The image must be a JPEG or a PNG file, up to 4.5 MB. Each network also has its own rules for the image dimensions, which are checked by PinMeTo. You can find them in the [Media API documentation](https://api.pinmeto.com/documentation/media/v1/).
+
+By default, your PinMeTo account settings decide if the images are published without a review. Pass `auto_approve: false` to review them first:
+
+```php
+$pinmeto->uploadLocationImage('8', '/path/to/image.jpg', auto_approve: false);
 ```
 
 ## Response
 
-For every method described here, the response will be a JSON data format. Please find all the details in the [PinMeTo official API documentation](#pinmeto-official-api-documentation).
+Every method returns the decoded response, as an array. Please find all the details in the [PinMeTo official API documentation](#pinmeto-official-api-documentation).
 
 ### Error handling
 
-By default, the response body is returned even if the API answers with an HTTP error. You can check the HTTP status code of the most recent response:
+A failed call throws an exception:
 
-```php
-$location = $pinmeto->getLocation('8');
-
-if($pinmeto->getLastStatusCode() === 404) {
-    // The location does not exist
-}
-```
-
-Or you can set the `throw_on_http_error` option to `true` to get an exception for every `4xx` and `5xx` response:
+| Exception | Reason |
+|---|---|
+| `AuthenticationException` | The credentials or the access token are rejected, or they don't have the needed permission |
+| `ValidationException` | The data is not valid, or the location already exists |
+| `NotFoundException` | The location or the resource does not exist |
+| `RateLimitException` | Too many requests. `getResetTime()` returns the Unix timestamp when you can try again, or `null` |
+| `ApiException` | Any other error response. It is also the parent class of the exceptions above |
+| `ConnectionException` | The API could not be reached, e.g. because of a timeout |
+| `PinMeToException` | The parent class of all the exceptions above |
 
 ```php
 use LHDev\PinMeToAPI\ApiException;
-use LHDev\PinMeToAPI\PinMeToAPI;
-
-$pinmeto = new PinMeToAPI([
-    'app_id' => 'PINMETO_APP_ID',
-    'app_secret' => 'PINMETO_APP_SECRET',
-    'account_id' => 'PINMETO_ACCOUNT_ID',
-    'mode' => 'live',
-    'throw_on_http_error' => true
-]);
+use LHDev\PinMeToAPI\NotFoundException;
 
 try {
     $location = $pinmeto->getLocation('8');
+} catch(NotFoundException) {
+    // The location does not exist
 } catch(ApiException $e) {
-    echo $e->getStatusCode(); // e.g. 404
+    echo $e->getMessage();
+    echo $e->getStatusCode(); // e.g. 500
     echo $e->getResponseBody(); // The response body, as sent by the API
 }
 ```
 
-An `ApiException` is always thrown if the access token can't be retrieved. Connection problems (e.g. a timeout) always throw an `Exception`.
+Wrong arguments, such as an unknown network name, throw an `InvalidArgumentException` before any request is sent. The library does not retry the failed calls.
 
 ## Access token cache
 
@@ -290,6 +345,8 @@ $pinmeto = new LHDev\PinMeToAPI\PinMeToAPI([
 
 The token is stored in plain text. Use a directory that is outside the web root and that other users can't access.
 
+To use another storage, such as Redis, implement the `LHDev\PinMeToAPI\TokenCache` interface and pass your object in the `token_cache` option.
+
 ## Tests
 
 ```bash
@@ -303,8 +360,11 @@ The tests use a local mock server. They don't call the PinMeTo API and don't nee
 This library is licensed under the MIT License. See the [LICENSE.md](LICENSE.md) file for details.
 
 ## PinMeTo official API documentation
-* The V2 documentation (locations data) is available on [PinMeTo GitHub](https://github.com/PinMeTo/documentation)
-* The V3 documentation (locations metrics) is available on [PinMeTo API - Documentation](https://api.pinmeto.com/documentation/v3/)
+* [Locations API v4](https://api.pinmeto.com/documentation/locations/v4/)
+* [Insights API v4](https://api.pinmeto.com/documentation/v4/) (metrics)
+* [Insights API v3](https://api.pinmeto.com/documentation/v3/) (keywords and ratings)
+* [Media API v1](https://api.pinmeto.com/documentation/media/v1/)
+* [Overview and authentication](https://github.com/PinMeTo/documentation)
 
 ## Disclaimer
 I am not affiliated with PinMeTo, but I am a developer who sees the value of their location services and wanted to create tools to simplify integration for the PHP community.
