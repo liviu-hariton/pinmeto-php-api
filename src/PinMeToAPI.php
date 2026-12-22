@@ -4,20 +4,24 @@ declare(strict_types=1);
 
 namespace LHDev\PinMeToAPI;
 
-use Exception;
-use stdClass;
+use InvalidArgumentException;
+use JsonException;
 
 class PinMeToAPI {
-    const _ENDPOINT_LIVE = 'https://api.pinmeto.com';
-    const _ENDPOINT_TEST = 'https://api.test.pinmeto.com';
-
-    private string $endpoint;
-
-    const _API_VERSION_LOCATIONS = '2';
-    const _API_VERSION_METRICS = '3';
-
-    const _NETWORKS = [
-        'google', 'facebook', 'bing', 'apple'
+    /**
+     * Each API has its own host. The access token always comes from the `main` one
+     */
+    private const HOSTS = [
+        'live' => [
+            'main' => 'https://api.pinmeto.com',
+            'locations' => 'https://locations.api.pinmeto.com',
+            'media' => 'https://media.api.pinmeto.com',
+        ],
+        'test' => [
+            'main' => 'https://api.test.pinmeto.com',
+            'locations' => 'https://locations.api.test.pinmeto.com',
+            'media' => 'https://media.api.test.pinmeto.com',
+        ],
     ];
 
     /**
@@ -41,21 +45,21 @@ class PinMeToAPI {
      */
     private string $account_id;
 
-    private string $token;
+    /**
+     * The library working mode: `live` or `test`
+     *
+     * @var string
+     */
+    private string $mode;
+
+    private TokenCache $token_cache;
 
     /**
-     * Directory where the access token is cached. When it is null, the token is cached in the PHP session
+     * The access token that is currently used and the Unix timestamp when it expires
      *
-     * @var string|null
+     * @var array{token: string, expires: int}|null
      */
-    private ?string $token_cache_dir = null;
-
-    /**
-     * Throw an `ApiException` when the API answers with an HTTP error status (4xx or 5xx)
-     *
-     * @var bool
-     */
-    private bool $throw_on_http_error = false;
+    private ?array $token = null;
 
     /**
      * The HTTP status code of the most recent API response
@@ -69,6 +73,8 @@ class PinMeToAPI {
      * Initialize it with your `Account ID`, `App ID` and `App Secret` values. You can get them / generate them inside
      * your PinMeTo Account Settings - https://places.pinmeto.com/account-settings/
      *
+     * The access token is requested by the first API call, so wrong credentials are only reported at that point.
+     *
      * @param array $config_data Should contain the keys:<br>
      * 'app_id' - the PinMeTo `App ID`<br>
      * 'app_secret' - the PinMeTo `App Secret`<br>
@@ -76,91 +82,66 @@ class PinMeToAPI {
      * 'mode' - the library working mode: `live` or `test`<br>
      * 'token_cache_dir' - (optional) an existing, private and writable directory where the access token is cached,
      * instead of the PHP session. Recommended for CLI scripts and cron jobs<br>
-     * 'throw_on_http_error' - (optional) set it to `true` to get an `ApiException` for the 4xx and 5xx responses
-     * (defaults to `false`)
+     * 'token_cache' - (optional) your own `TokenCache` implementation, instead of `token_cache_dir`
      *
-     * @throws Exception
+     * @throws InvalidArgumentException
      */
     public function __construct(array $config_data)
-    {
-        $this->saveConfig($config_data);
-
-        $this->token = $this->authenticate();
-    }
-
-    /**
-     * Validate configuration data
-     *
-     * @param array $config_data
-     * @throws Exception
-     */
-    private function validateConfig(array $config_data): void
     {
         $required_credentials = ['app_id', 'app_secret', 'account_id'];
 
         // Check if the required credentials are provided
         foreach($required_credentials as $credential) {
             if(empty($config_data[$credential])) {
-                throw new Exception("You need to provide the PinMeTo API credentials [`".implode('`, `', $required_credentials)."`]");
+                throw new InvalidArgumentException("You need to provide the PinMeTo API credentials [`".implode('`, `', $required_credentials)."`]");
             }
         }
 
         // Check if the working mode is set
-        if(empty($config_data['mode']) || !in_array($config_data['mode'], ['live', 'test'])) {
-            throw new Exception("You need to provide the library working mode: `live` or `test`");
+        if(!in_array($config_data['mode'] ?? null, array_keys(self::HOSTS), true)) {
+            throw new InvalidArgumentException("You need to provide the library working mode: `live` or `test`");
         }
 
-        // Check if the token cache directory can be used
-        if(isset($config_data['token_cache_dir']) && (!is_dir($config_data['token_cache_dir']) || !is_writable($config_data['token_cache_dir']))) {
-            throw new Exception("The `token_cache_dir` value must be an existing and writable directory");
+        if(isset($config_data['token_cache'], $config_data['token_cache_dir'])) {
+            throw new InvalidArgumentException("You can use either `token_cache` or `token_cache_dir`, but not both");
         }
-    }
-
-    /**
-     * @throws Exception
-     */
-    private function saveConfig($config_data): void
-    {
-        $this->validateConfig($config_data);
 
         $this->app_id = $config_data['app_id'];
         $this->app_secret = $config_data['app_secret'];
         $this->account_id = $config_data['account_id'];
+        $this->mode = $config_data['mode'];
 
-        $this->token_cache_dir = $config_data['token_cache_dir'] ?? null;
-        $this->throw_on_http_error = (bool)($config_data['throw_on_http_error'] ?? false);
-
-        $this->endpoint = $this->setEndpoint($config_data['mode']);
-    }
-
-    /**
-     * Set the API endpoint based on the library's working mode. Possible values: `live` or `test`
-     *
-     * @var string $working_mode
-     * @return string
-     */
-    private function setEndpoint(string $working_mode): string
-    {
-        return $working_mode === 'live' ? self::_ENDPOINT_LIVE : self::_ENDPOINT_TEST;
+        $this->token_cache = $config_data['token_cache'] ?? (
+            isset($config_data['token_cache_dir']) ? new FileTokenCache($config_data['token_cache_dir']) : new SessionTokenCache()
+        );
     }
 
     /**
      * Get the API Access Token from the cache or request a new one if it is missing or it has expired
      *
      * @return string
-     * @throws Exception
+     * @throws PinMeToException
      */
-    private function authenticate(): string
+    private function getToken(): string
     {
-        $cached = $this->readCachedToken();
-
-        if($cached !== null) {
-            return $cached;
+        if($this->token === null || $this->token['expires'] <= time()) {
+            $this->token = $this->token_cache->get($this->tokenCacheKey()) ?? $this->requestToken();
         }
 
+        return $this->token['token'];
+    }
+
+    /**
+     * Request a new API Access Token
+     *
+     * @return array{token: string, expires: int}
+     * @throws PinMeToException
+     */
+    private function requestToken(): array
+    {
         $response = $this->sendRequest(
             'POST',
-            $this->endpoint.'/oauth/token',
+            self::HOSTS[$this->mode]['main'].'/oauth/token',
             [
                 'Content-Type: application/x-www-form-urlencoded',
                 'Authorization: Basic '.base64_encode($this->app_id.':'.$this->app_secret)
@@ -170,16 +151,23 @@ class PinMeToAPI {
 
         $this->last_status_code = $response['status'];
 
-        $result = json_decode($response['body']);
+        $result = json_decode($response['body'], true);
 
-        if($response['status'] >= 400 || empty($result->access_token)) {
-            throw new ApiException("Could not retrieve the token's value", $response['status'], $response['body']);
+        if($response['status'] > 400) {
+            throw ApiException::fromResponse($response['status'], $response['body'], $response['headers']);
+        }
+
+        // Rejected credentials are reported with the HTTP status 400
+        if($response['status'] === 400 || empty($result['access_token'])) {
+            throw new AuthenticationException("Could not retrieve the token's value", $response['status'], $response['body']);
         }
 
         // Renew the token one minute early, so it does not expire during a request
-        $this->cacheToken($result->access_token, time() + (int)($result->expires_in ?? 0) - 60);
+        $expires = time() + (int)($result['expires_in'] ?? 0) - 60;
 
-        return $result->access_token;
+        $this->token_cache->set($this->tokenCacheKey(), $result['access_token'], $expires);
+
+        return ['token' => $result['access_token'], 'expires' => $expires];
     }
 
     /**
@@ -189,114 +177,80 @@ class PinMeToAPI {
      */
     private function tokenCacheKey(): string
     {
-        return hash('sha256', implode("\n", [$this->endpoint, $this->account_id, $this->app_id, $this->app_secret]));
-    }
-
-    private function tokenCacheFile(): string
-    {
-        return $this->token_cache_dir.'/pinmeto-'.$this->tokenCacheKey().'.json';
+        return hash('sha256', implode("\n", [self::HOSTS[$this->mode]['main'], $this->account_id, $this->app_id, $this->app_secret]));
     }
 
     /**
-     * Get the token from the cache, if there is one and it's not expired
+     * Call the API and get the decoded response
      *
-     * @return string|null
-     */
-    private function readCachedToken(): ?string
-    {
-        if($this->token_cache_dir !== null) {
-            $file = $this->tokenCacheFile();
-            $cached = is_file($file) ? json_decode((string)file_get_contents($file), true) : null;
-        } else {
-            // A session can't be started after the output was sent. In this case the token is only kept for the current process
-            if(session_status() === PHP_SESSION_NONE && !headers_sent()) {
-                session_start();
-            }
-
-            $cached = $_SESSION['_pinmeto_tokens'][$this->tokenCacheKey()] ?? null;
-        }
-
-        if(empty($cached['token']) || ($cached['expires'] ?? 0) <= time()) {
-            return null;
-        }
-
-        return $cached['token'];
-    }
-
-    /**
-     * @throws Exception
-     */
-    private function cacheToken(string $token, int $expires): void
-    {
-        $data = ['token' => $token, 'expires' => $expires];
-
-        if($this->token_cache_dir === null) {
-            $_SESSION['_pinmeto_tokens'][$this->tokenCacheKey()] = $data;
-
-            return;
-        }
-
-        // tempnam() creates a file that only the current user can read. The rename makes the update atomic
-        $temporary_file = tempnam($this->token_cache_dir, 'pinmeto-');
-
-        if($temporary_file === false || file_put_contents($temporary_file, json_encode($data)) === false || !rename($temporary_file, $this->tokenCacheFile())) {
-            throw new Exception("Could not write the access token in the `token_cache_dir` directory");
-        }
-    }
-
-    /**
-     * Build the base URL for the Locations V2 API
-     *
-     * @return string
-     */
-    private function locationsUrl(): string
-    {
-        return $this->endpoint.'/v'.self::_API_VERSION_LOCATIONS.'/'.rawurlencode($this->account_id).'/';
-    }
-
-    /**
-     * Build the base URL for the Metrics V3 API
-     *
-     * @return string
-     */
-    private function metricsUrl(): string
-    {
-        return $this->endpoint.'/listings/v'.self::_API_VERSION_METRICS.'/'.rawurlencode($this->account_id).'/';
-    }
-
-    /**
-     * Call the API and get the requested data, if available
-     *
-     * @param string $url The full URL to call
-     * @param array $parameters Any data that should be transmitted
      * @param string $method The HTTP method
-     * @return string
-     * @throws Exception
+     * @param string $url
+     * @param array $query The query string parameters. The null values are not sent
+     * @param array|null $json The data to send as JSON
+     * @param array|null $form The data to send as a multipart form
+     * @return array
+     * @throws PinMeToException
      */
-    private function connect(string $url, array $parameters = [], string $method = 'GET'): string
+    private function call(string $method, string $url, array $query = [], ?array $json = null, ?array $form = null): array
     {
-        $body = null;
+        $query = http_build_query(array_map(self::formatValue(...), $query));
 
-        if(count($parameters) > 0) {
-            if($method === 'GET') {
-                $url .= '?'.http_build_query($parameters);
-            } else {
-                $body = json_encode($parameters);
+        if($query !== '') {
+            $url .= '?'.$query;
+        }
+
+        $headers = ['Accept: application/json'];
+        $body = $form;
+
+        if($json !== null) {
+            $headers[] = 'Content-Type: application/json';
+
+            try {
+                $body = json_encode((object)$json, JSON_THROW_ON_ERROR);
+            } catch(JsonException $e) {
+                throw new InvalidArgumentException('The data can not be converted to JSON: '.$e->getMessage(), 0, $e);
             }
         }
 
-        $response = $this->sendRequest($method, $url, [
-            'Content-Type: application/json',
-            'Authorization: Bearer '.$this->token
-        ], $body);
+        $headers[] = 'Authorization: Bearer '.$this->getToken();
+
+        $response = $this->sendRequest($method, $url, $headers, $body);
 
         $this->last_status_code = $response['status'];
 
-        if($this->throw_on_http_error && $response['status'] >= 400) {
-            throw new ApiException('The API request failed with the HTTP status '.$response['status'], $response['status'], $response['body']);
+        if($response['status'] === 401) {
+            // Forget the rejected token, so that the next call requests a new one
+            $this->token = null;
+            $this->token_cache->delete($this->tokenCacheKey());
         }
 
-        return $response['body'];
+        if($response['status'] >= 400) {
+            throw ApiException::fromResponse($response['status'], $response['body'], $response['headers']);
+        }
+
+        if($response['body'] === '') {
+            return [];
+        }
+
+        $result = json_decode($response['body'], true);
+
+        if(!is_array($result)) {
+            throw new ApiException('The API response is not valid', $response['status'], $response['body']);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Format a value for a query string or a form: booleans as `true` or `false`, lists as comma separated values
+     */
+    private static function formatValue(mixed $value): mixed
+    {
+        return match(true) {
+            is_bool($value) => $value ? 'true' : 'false',
+            is_array($value) => implode(',', $value),
+            default => $value,
+        };
     }
 
     /**
@@ -305,48 +259,54 @@ class PinMeToAPI {
      * @param string $method
      * @param string $url
      * @param array $headers
-     * @param string|null $body
-     * @return array{status: int, body: string}
-     * @throws Exception
+     * @param string|array|null $body A string, or an array for a multipart form
+     * @return array{status: int, headers: array<string, string>, body: string}
+     * @throws ConnectionException
      */
-    protected function sendRequest(string $method, string $url, array $headers, ?string $body = null): array
+    protected function sendRequest(string $method, string $url, array $headers, string|array|null $body = null): array
     {
+        $response_headers = [];
+
         $ch = curl_init();
 
         if($body !== null) {
             curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
         }
 
-        if($method === 'POST') {
-            curl_setopt($ch, CURLOPT_POST, true);
-        }
-
-        if($method === 'PUT') {
-            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PUT');
-        }
-
+        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+        // The multipart forms contain images, so they need more time
+        curl_setopt($ch, CURLOPT_TIMEOUT, is_array($body) ? 60 : 20);
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, static function($ch, string $line) use (&$response_headers): int {
+            $parts = explode(':', $line, 2);
+
+            if(count($parts) === 2) {
+                $response_headers[strtolower(trim($parts[0]))] = trim($parts[1]);
+            }
+
+            return strlen($line);
+        });
 
         $result = curl_exec($ch);
 
         if($result === false) {
             $curl_errno = curl_errno($ch);
-            $curl_error = curl_error($ch);
 
-            throw match($curl_errno) {
-                CURLE_COULDNT_CONNECT => new Exception('Could not connect to API (error '.$curl_errno.': '.$curl_error.')'),
-                CURLE_OPERATION_TIMEOUTED => new Exception('Operation timed out (error '.$curl_errno.': '.$curl_error.')'),
-                CURLE_SSL_CACERT => new Exception('Peer certificate cannot be authenticated (error '.$curl_errno.': '.$curl_error.')'),
-                CURLE_TOO_MANY_REDIRECTS => new Exception('The amount of redirections (error '.$curl_errno.': '.$curl_error.')'),
-                default => new Exception('cURL Error (error '.$curl_errno.': '.$curl_error.')'),
+            $message = match($curl_errno) {
+                CURLE_COULDNT_CONNECT => 'Could not connect to API',
+                CURLE_OPERATION_TIMEOUTED => 'Operation timed out',
+                CURLE_SSL_CACERT => 'Peer certificate cannot be authenticated',
+                default => 'cURL Error',
             };
+
+            throw new ConnectionException($message.' (error '.$curl_errno.': '.curl_error($ch).')', $curl_errno);
         }
 
         return [
             'status' => curl_getinfo($ch, CURLINFO_RESPONSE_CODE),
+            'headers' => $response_headers,
             'body' => $result,
         ];
     }
@@ -362,88 +322,40 @@ class PinMeToAPI {
     }
 
     /**
-     * Get all available locations
+     * Build an URL from its path segments
      *
-     * @param array (optional) $parameters Possible keys:<br>
-     * `pagesize` - Number of locations that should be returned (default: 100, maximum: 250)<br>
-     * `next` - Id of starting point to next page<br>
-     * `before` - Id of starting point to previous page
-     *
-     * @return bool|string|stdClass
-     * @throws Exception
+     * @param string $host The API host: `main`, `locations` or `media`
+     * @param string $prefix The part of the path that is before the Account ID
+     * @param string ...$segments The part of the path that is after the Account ID. The empty segments are skipped
+     * @return string
      */
-    public function getLocations(array $parameters = []): bool|string|stdClass
+    private function url(string $host, string $prefix, string ...$segments): string
     {
-        return $this->connect($this->locationsUrl().'locations', $parameters);
+        $segments = array_filter($segments, static fn(string $segment): bool => $segment !== '');
+
+        return self::HOSTS[$this->mode][$host].'/'.$prefix.'/'.implode('/', array_map('rawurlencode', [$this->account_id, ...$segments]));
     }
 
     /**
-     * Get the details for a specific location
+     * Check a value that can't be missing from the path, because the request would reach another endpoint
      *
-     * @param string $store_id
-     * @return bool|stdClass|string
-     * @throws Exception
+     * @throws InvalidArgumentException
      */
-    public function getLocation(string $store_id): bool|string|stdClass
+    private static function requireValue(string $name, string $value): void
     {
-        return $this->connect($this->locationsUrl().'locations/'.rawurlencode($store_id));
-    }
-
-    /**
-     * Create a new location
-     *
-     * @param array $parameters
-     * @param bool $upsert
-     * @return bool|string|stdClass
-     * @throws Exception
-     */
-    public function createLocation(array $parameters = [], bool $upsert = false): bool|string|stdClass
-    {
-        return $this->connect($this->locationsUrl().'locations/'.($upsert ? '?upsert=true' : ''), $parameters, 'POST');
-    }
-
-    /**
-     * Update an existing location
-     *
-     * @param string $store_id
-     * @param array $parameters
-     * @return bool|string|stdClass
-     * @throws Exception
-     */
-    public function updateLocation(string $store_id, array $parameters = []): bool|string|stdClass
-    {
-        return $this->connect($this->locationsUrl().'locations/'.rawurlencode($store_id), $parameters, 'PUT');
-    }
-
-    /**
-     * Get the metrics data for all locations or for a specific location
-     *
-     * @param string $source The data source (`google` or `facebook`))
-     * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM-DD format
-     * @param string $to_date The end date of the calendaristic interval, in the YYYY-MM-DD format
-     * @param array $fields The specific fields values that should be returned (if none provided, it returns everything)).
-     * All available fields are described here https://api.pinmeto.com/documentation/v3/
-     *
-     * @param string $store_id (optional) The specific Store ID
-     * @return bool|stdClass|string
-     * @throws Exception
-     */
-    public function getMetrics(string $source, string $from_date, string $to_date, array $fields = [], string $store_id = ''): bool|string|stdClass
-    {
-        if(!in_array($source, ['google', 'facebook'])) {
-            throw new Exception("You need to provide a valid source - `google` or `facebook`");
+        if(in_array(trim($value), ['', '.', '..'], true)) {
+            throw new InvalidArgumentException("You need to provide a valid ".$name);
         }
+    }
 
-        $parameters = [
-            'from' => $from_date,
-            'to' => $to_date,
-        ];
-
-        if(count($fields) > 0) {
-            $parameters['fields'] = implode(",", $fields);
+    /**
+     * @throws InvalidArgumentException
+     */
+    private static function requireOneOf(string $name, string $value, array $allowed): void
+    {
+        if(!in_array($value, $allowed, true)) {
+            throw new InvalidArgumentException("The provided ".$name." is not valid. Possible values: `".implode('`, `', $allowed)."`");
         }
-
-        return $this->connect($this->metricsUrl().'insights/'.$source.'/'.rawurlencode($store_id), $parameters);
     }
 
     /**
@@ -452,56 +364,34 @@ class PinMeToAPI {
      * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM format
      * @param string $to_date The end date of the calendaristic interval, in the YYYY-MM format
      * @param string $store_id (optional) The specific Store ID
-     * @return bool|string|stdClass
-     * @throws Exception
+     * @return array
+     * @throws PinMeToException
      */
-    public function getKeywords(string $from_date, string $to_date, string $store_id = ''): bool|string|stdClass
+    public function getKeywords(string $from_date, string $to_date, string $store_id = ''): array
     {
-        $parameters = [
+        return $this->call('GET', $this->url('main', 'listings/v3', 'insights', 'google-keywords', $store_id), [
             'from' => $from_date,
             'to' => $to_date,
-        ];
-
-        return $this->connect($this->metricsUrl().'insights/google-keywords/'.rawurlencode($store_id), $parameters);
+        ]);
     }
 
     /**
      * Get the ratings data for all locations or for a specific location
      *
-     * @param string $source The data source (`google` or `facebook`))
+     * @param string $source The data source (`google` or `facebook`)
      * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM-DD format
      * @param string $to_date The end date of the calendaristic interval, in the YYYY-MM-DD format
      * @param string $store_id (optional) The specific Store ID
-     * @return bool|string|stdClass
-     * @throws Exception
+     * @return array
+     * @throws PinMeToException
      */
-    public function getRatings(string $source, string $from_date, string $to_date, string $store_id = ''): bool|string|stdClass
+    public function getRatings(string $source, string $from_date, string $to_date, string $store_id = ''): array
     {
-        if(!in_array($source, ['google', 'facebook'])) {
-            throw new Exception("You need to provide a valid source - `google` or `facebook`");
-        }
+        self::requireOneOf('source', $source, ['google', 'facebook']);
 
-        $parameters = [
+        return $this->call('GET', $this->url('main', 'listings/v3', 'ratings', $source, $store_id), [
             'from' => $from_date,
             'to' => $to_date,
-        ];
-
-        return $this->connect($this->metricsUrl().'ratings/'.$source.'/'.rawurlencode($store_id), $parameters);
-    }
-
-    /**
-     * Get the categories for a specific network
-     *
-     * @param string $network The network name (`google` or `apple` or `facebook` or `bing`)
-     * @return bool|string|stdClass
-     * @throws Exception
-     */
-    public function getNetworkCategories(string $network): bool|string|stdClass
-    {
-        if(!in_array($network, self::_NETWORKS)) {
-            throw new Exception("The provided network name is not valid. Possible values: `".implode('`, `', self::_NETWORKS)."`");
-        }
-
-        return $this->connect($this->locationsUrl().'categories/'.$network);
+        ]);
     }
 }

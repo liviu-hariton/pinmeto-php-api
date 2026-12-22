@@ -17,12 +17,12 @@
   },
   "keywords": ["pinmeto", "rest", "pinmeto-php", "pinmeto-rest", "pinmeto-api"],
   "require": {
-    "php": "8.*",
+    "php": "^8.2",
     "ext-curl": "*",
     "ext-json": "*"
   },
   "require-dev": {
-    "phpunit/phpunit": "^9.6 || ^10.5 || ^11.5"
+    "phpunit/phpunit": "^11.5"
   },
   "autoload": {
     "psr-4": {

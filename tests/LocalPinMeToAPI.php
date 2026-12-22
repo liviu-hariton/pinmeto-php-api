@@ -12,19 +12,8 @@ use LHDev\PinMeToAPI\PinMeToAPI;
 class LocalPinMeToAPI extends PinMeToAPI {
     public static string $server = '';
 
-    protected function sendRequest(string $method, string $url, array $headers, ?string $body = null): array
+    protected function sendRequest(string $method, string $url, array $headers, string|array|null $body = null): array
     {
-        $url = str_replace(
-            [self::_ENDPOINT_LIVE.'/', self::_ENDPOINT_TEST.'/'],
-            [self::$server.'/live/', self::$server.'/test/'],
-            $url,
-            $replaced
-        );
-
-        if($replaced !== 1) {
-            throw new \LogicException('Unexpected URL: '.$url);
-        }
-
-        return parent::sendRequest($method, $url, $headers, $body);
+        return parent::sendRequest($method, str_replace('https://', self::$server.'/', $url), $headers, $body);
     }
 }
