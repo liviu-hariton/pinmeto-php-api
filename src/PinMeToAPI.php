@@ -25,6 +25,10 @@ class PinMeToAPI {
         ],
     ];
 
+    private const CATEGORY_NETWORKS = [
+        'google', 'facebook', 'apple', 'bing', 'foursquare', 'here', 'tomtom', 'overture'
+    ];
+
     /**
      * The PinMeTo `App ID`
      *
@@ -452,6 +456,97 @@ class PinMeToAPI {
         self::requireValue('Store ID', $store_id);
 
         return $this->call('PATCH', $this->url('locations', 'v4', 'locations', $store_id), ['publish' => $publish], $parameters);
+    }
+
+    /**
+     * Get the labels that are defined for the account
+     *
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getLabels(): array
+    {
+        return $this->call('GET', $this->url('locations', 'v4', 'labels'));
+    }
+
+    /**
+     * Search for the Google service areas that can be used for a location
+     *
+     * @param string $query The name of the area
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getServiceAreas(string $query): array
+    {
+        return $this->call('GET', $this->url('locations', 'v4', 'serviceAreas'), ['query' => $query]);
+    }
+
+    /**
+     * Get the supported countries
+     *
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getCountries(): array
+    {
+        return $this->call('GET', $this->url('locations', 'v4', 'countries'));
+    }
+
+    /**
+     * Get the states of a country
+     *
+     * @param string $country The country name or its ISO 3166-1 code, e.g. `Sweden`, `SE` or `SWE`
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getStates(string $country): array
+    {
+        self::requireValue('country', $country);
+
+        return $this->call('GET', $this->url('locations', 'v4', 'countries', $country, 'states'));
+    }
+
+    /**
+     * Get the categories for a specific network
+     *
+     * @param string $network The network name. Possible values: `google`, `facebook`, `apple`, `bing`, `foursquare`, `here`,
+     * `tomtom` and `overture`
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getNetworkCategories(string $network): array
+    {
+        self::requireOneOf('network', $network, self::CATEGORY_NETWORKS);
+
+        return $this->call('GET', $this->url('locations', 'v4', 'categories', $network));
+    }
+
+    /**
+     * Get the attributes that are available for a Google category
+     *
+     * @param string $category_id A category ID from `getNetworkCategories('google')`
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getGoogleAttributes(string $category_id): array
+    {
+        self::requireValue('category ID', $category_id);
+
+        return $this->call('GET', $this->url('locations', 'v4', 'categories', 'google', $category_id, 'attributes'));
+    }
+
+    /**
+     * Get the services that are available for a Google category
+     *
+     * @param string $category_id A category ID from `getNetworkCategories('google')`, e.g. `gcid:barber_shop`
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getGoogleServices(string $category_id): array
+    {
+        self::requireValue('category ID', $category_id);
+
+        return $this->call('GET', $this->url('locations', 'v4', 'categories', 'google', $category_id, 'services'));
     }
 
     /**
