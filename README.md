@@ -22,6 +22,10 @@ Integration with PinMeTo offers the ability to fetch information and send update
   * [Get locations Google keywords](#google-keywords)
   * [Get locations ratings](#ratings)
   * [Get network categories](#network-categories)
+* [Response](#response)
+  * [Error handling](#error-handling)
+* [Access token cache](#access-token-cache)
+* [Tests](#tests)
 * [License](#license)
 * [PinMeTo official API documentation](#pinmeto-official-api-documentation)
 * [Disclaimer](#disclaimer)
@@ -47,7 +51,7 @@ or add the following to your composer.json file
 ```json
 {
   "require": {
-    "liviu-hariton/pinmeto-php-api": "^0.1.0"
+    "liviu-hariton/pinmeto-php-api": "^0.2.1"
   }
 }
 ```
@@ -87,7 +91,7 @@ Optionally, you can also pass an array of parameters
 
 ```php
 $parameters = [
-    'pagesize' => '2' // Number of locations that the request returns, default 100, max 250
+    'pagesize' => '2', // Number of locations that the request returns, default 100, max 250
     'next' => '569652a91151474860f5e173', // (string) Id of starting point to next page
     'before' => '569649b49c5ec8685e11175e', // (string) Id of starting point to previous page
 ];
@@ -230,7 +234,70 @@ $category_networks = $pinmeto->getNetworkCategories(
 
 ## Response
 
-For every method described here, the response will be a JSON data format. Please find al the details in the [PinMeTo official API documentation](#pinmeto-official-api-documentation).
+For every method described here, the response will be a JSON data format. Please find all the details in the [PinMeTo official API documentation](#pinmeto-official-api-documentation).
+
+### Error handling
+
+By default, the response body is returned even if the API answers with an HTTP error. You can check the HTTP status code of the most recent response:
+
+```php
+$location = $pinmeto->getLocation('8');
+
+if($pinmeto->getLastStatusCode() === 404) {
+    // The location does not exist
+}
+```
+
+Or you can set the `throw_on_http_error` option to `true` to get an exception for every `4xx` and `5xx` response:
+
+```php
+use LHDev\PinMeToAPI\ApiException;
+use LHDev\PinMeToAPI\PinMeToAPI;
+
+$pinmeto = new PinMeToAPI([
+    'app_id' => 'PINMETO_APP_ID',
+    'app_secret' => 'PINMETO_APP_SECRET',
+    'account_id' => 'PINMETO_ACCOUNT_ID',
+    'mode' => 'live',
+    'throw_on_http_error' => true
+]);
+
+try {
+    $location = $pinmeto->getLocation('8');
+} catch(ApiException $e) {
+    echo $e->getStatusCode(); // e.g. 404
+    echo $e->getResponseBody(); // The response body, as sent by the API
+}
+```
+
+An `ApiException` is always thrown if the access token can't be retrieved. Connection problems (e.g. a timeout) always throw an `Exception`.
+
+## Access token cache
+
+The access token is valid for one hour and PinMeTo limits how many tokens you can request. By default, the library caches the token in the PHP session.
+
+CLI scripts and cron jobs don't keep a session between runs, so they request a new token each time. To avoid this, set the `token_cache_dir` option to an existing and writable directory:
+
+```php
+$pinmeto = new LHDev\PinMeToAPI\PinMeToAPI([
+    'app_id' => 'PINMETO_APP_ID',
+    'app_secret' => 'PINMETO_APP_SECRET',
+    'account_id' => 'PINMETO_ACCOUNT_ID',
+    'mode' => 'live',
+    'token_cache_dir' => '/path/to/a/private/directory'
+]);
+```
+
+The token is stored in plain text. Use a directory that is outside the web root and that other users can't access.
+
+## Tests
+
+```bash
+composer install
+composer test
+```
+
+The tests use a local mock server. They don't call the PinMeTo API and don't need credentials.
 
 ## License
 This library is licensed under the MIT License. See the [LICENSE.md](LICENSE.md) file for details.

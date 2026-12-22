@@ -44,6 +44,27 @@ class PinMeToAPI {
     private string $token;
 
     /**
+     * Directory where the access token is cached. When it is null, the token is cached in the PHP session
+     *
+     * @var string|null
+     */
+    private ?string $token_cache_dir = null;
+
+    /**
+     * Throw an `ApiException` when the API answers with an HTTP error status (4xx or 5xx)
+     *
+     * @var bool
+     */
+    private bool $throw_on_http_error = false;
+
+    /**
+     * The HTTP status code of the most recent API response
+     *
+     * @var int|null
+     */
+    private ?int $last_status_code = null;
+
+    /**
      * Constructor
      * Initialize it with your `Account ID`, `App ID` and `App Secret` values. You can get them / generate them inside
      * your PinMeTo Account Settings - https://places.pinmeto.com/account-settings/
@@ -52,7 +73,11 @@ class PinMeToAPI {
      * 'app_id' - the PinMeTo `App ID`<br>
      * 'app_secret' - the PinMeTo `App Secret`<br>
      * 'account_id' - the PinMeTo `Account ID`<br>
-     * 'mode' - the library working mode: `live` or `test` (defaults to `test`)
+     * 'mode' - the library working mode: `live` or `test`<br>
+     * 'token_cache_dir' - (optional) an existing, private and writable directory where the access token is cached,
+     * instead of the PHP session. Recommended for CLI scripts and cron jobs<br>
+     * 'throw_on_http_error' - (optional) set it to `true` to get an `ApiException` for the 4xx and 5xx responses
+     * (defaults to `false`)
      *
      * @throws Exception
      */
@@ -84,6 +109,11 @@ class PinMeToAPI {
         if(empty($config_data['mode']) || !in_array($config_data['mode'], ['live', 'test'])) {
             throw new Exception("You need to provide the library working mode: `live` or `test`");
         }
+
+        // Check if the token cache directory can be used
+        if(isset($config_data['token_cache_dir']) && (!is_dir($config_data['token_cache_dir']) || !is_writable($config_data['token_cache_dir']))) {
+            throw new Exception("The `token_cache_dir` value must be an existing and writable directory");
+        }
     }
 
     /**
@@ -96,6 +126,9 @@ class PinMeToAPI {
         $this->app_id = $config_data['app_id'];
         $this->app_secret = $config_data['app_secret'];
         $this->account_id = $config_data['account_id'];
+
+        $this->token_cache_dir = $config_data['token_cache_dir'] ?? null;
+        $this->throw_on_http_error = (bool)($config_data['throw_on_http_error'] ?? false);
 
         $this->endpoint = $this->setEndpoint($config_data['mode']);
     }
@@ -112,98 +145,188 @@ class PinMeToAPI {
     }
 
     /**
-     * Get the API Access Token and cache it in the current Session or regenerate it if it has expired
+     * Get the API Access Token from the cache or request a new one if it is missing or it has expired
      *
-     * @return string|null
+     * @return string
      * @throws Exception
      */
-    private function authenticate(): string|null
+    private function authenticate(): string
     {
-        if(session_status() == PHP_SESSION_NONE) {
-            session_start();
+        $cached = $this->readCachedToken();
+
+        if($cached !== null) {
+            return $cached;
         }
 
-        // Check if the token is set or it's not expired
-        if(!isset($_SESSION['_pinmeto_token']) || $_SESSION['_pinmeto_token_expire'] < time()) {
-            $result = json_decode($this->connect('oauth/token', ['grant_type' => 'client_credentials'], 'POST'));
+        $response = $this->sendRequest(
+            'POST',
+            $this->endpoint.'/oauth/token',
+            [
+                'Content-Type: application/x-www-form-urlencoded',
+                'Authorization: Basic '.base64_encode($this->app_id.':'.$this->app_secret)
+            ],
+            http_build_query(['grant_type' => 'client_credentials'])
+        );
 
-            if(empty($result->access_token)) {
-                throw new Exception("Could not retrieve the token's value");
-            }
+        $this->last_status_code = $response['status'];
 
-            $this->token = $result->access_token;
+        $result = json_decode($response['body']);
 
-            $_SESSION['_pinmeto_token'] = $this->token;
-            $_SESSION['_pinmeto_token_expire'] = time() + $result->expires_in;
+        if($response['status'] >= 400 || empty($result->access_token)) {
+            throw new ApiException("Could not retrieve the token's value", $response['status'], $response['body']);
         }
 
-        return $_SESSION['_pinmeto_token'];
+        // Renew the token one minute early, so it does not expire during a request
+        $this->cacheToken($result->access_token, time() + (int)($result->expires_in ?? 0) - 60);
+
+        return $result->access_token;
     }
 
     /**
-     * Perform the actual connection and get the requested data, if available
+     * Identify the cached token, so that it is never shared between different accounts, credentials or working modes
      *
-     * @param string $call The API method to call
-     * @param array $parameters Any data that should be transmitted
-     * @param string $method The HTTP method
-     * @return bool|string|stdClass
+     * @return string
+     */
+    private function tokenCacheKey(): string
+    {
+        return hash('sha256', implode("\n", [$this->endpoint, $this->account_id, $this->app_id, $this->app_secret]));
+    }
+
+    private function tokenCacheFile(): string
+    {
+        return $this->token_cache_dir.'/pinmeto-'.$this->tokenCacheKey().'.json';
+    }
+
+    /**
+     * Get the token from the cache, if there is one and it's not expired
+     *
+     * @return string|null
+     */
+    private function readCachedToken(): ?string
+    {
+        if($this->token_cache_dir !== null) {
+            $file = $this->tokenCacheFile();
+            $cached = is_file($file) ? json_decode((string)file_get_contents($file), true) : null;
+        } else {
+            // A session can't be started after the output was sent. In this case the token is only kept for the current process
+            if(session_status() === PHP_SESSION_NONE && !headers_sent()) {
+                session_start();
+            }
+
+            $cached = $_SESSION['_pinmeto_tokens'][$this->tokenCacheKey()] ?? null;
+        }
+
+        if(empty($cached['token']) || ($cached['expires'] ?? 0) <= time()) {
+            return null;
+        }
+
+        return $cached['token'];
+    }
+
+    /**
      * @throws Exception
      */
-    private function connect(string $call, array $parameters = array(), string $method = 'GET'): bool|string|stdClass
+    private function cacheToken(string $token, int $expires): void
+    {
+        $data = ['token' => $token, 'expires' => $expires];
+
+        if($this->token_cache_dir === null) {
+            $_SESSION['_pinmeto_tokens'][$this->tokenCacheKey()] = $data;
+
+            return;
+        }
+
+        // tempnam() creates a file that only the current user can read. The rename makes the update atomic
+        $temporary_file = tempnam($this->token_cache_dir, 'pinmeto-');
+
+        if($temporary_file === false || file_put_contents($temporary_file, json_encode($data)) === false || !rename($temporary_file, $this->tokenCacheFile())) {
+            throw new Exception("Could not write the access token in the `token_cache_dir` directory");
+        }
+    }
+
+    /**
+     * Build the base URL for the Locations V2 API
+     *
+     * @return string
+     */
+    private function locationsUrl(): string
+    {
+        return $this->endpoint.'/v'.self::_API_VERSION_LOCATIONS.'/'.rawurlencode($this->account_id).'/';
+    }
+
+    /**
+     * Build the base URL for the Metrics V3 API
+     *
+     * @return string
+     */
+    private function metricsUrl(): string
+    {
+        return $this->endpoint.'/listings/v'.self::_API_VERSION_METRICS.'/'.rawurlencode($this->account_id).'/';
+    }
+
+    /**
+     * Call the API and get the requested data, if available
+     *
+     * @param string $url The full URL to call
+     * @param array $parameters Any data that should be transmitted
+     * @param string $method The HTTP method
+     * @return string
+     * @throws Exception
+     */
+    private function connect(string $url, array $parameters = [], string $method = 'GET'): string
+    {
+        $body = null;
+
+        if(count($parameters) > 0) {
+            if($method === 'GET') {
+                $url .= '?'.http_build_query($parameters);
+            } else {
+                $body = json_encode($parameters);
+            }
+        }
+
+        $response = $this->sendRequest($method, $url, [
+            'Content-Type: application/json',
+            'Authorization: Bearer '.$this->token
+        ], $body);
+
+        $this->last_status_code = $response['status'];
+
+        if($this->throw_on_http_error && $response['status'] >= 400) {
+            throw new ApiException('The API request failed with the HTTP status '.$response['status'], $response['status'], $response['body']);
+        }
+
+        return $response['body'];
+    }
+
+    /**
+     * Perform the actual HTTP request
+     *
+     * @param string $method
+     * @param string $url
+     * @param array $headers
+     * @param string|null $body
+     * @return array{status: int, body: string}
+     * @throws Exception
+     */
+    protected function sendRequest(string $method, string $url, array $headers, ?string $body = null): array
     {
         $ch = curl_init();
 
-        // In case of authorization
-        if(str_contains($call, "token")) {
-            $url = $this->endpoint.'/'.$call;
-
-            $headers = array(
-                'Content-Type: application/x-www-form-urlencoded',
-                'Authorization: Basic '.base64_encode($this->app_id.':'.$this->app_secret)
-            );
-        } else {
-            $headers = array(
-                'Content-Type: application/json',
-                'Authorization: Bearer '.$this->token
-            );
-        }
-
-        // In case of locations V2 API
-        if(!str_contains($call, "token") && !str_contains($call, "google") && !str_contains($call, "facebook")) {
-            $url = $this->endpoint.'/v'.self::_API_VERSION_LOCATIONS.'/'.$this->account_id.'/'.$call;
-        }
-
-        if(str_contains($call, "categories/")) {
-            $url = $this->endpoint.'/v'.self::_API_VERSION_LOCATIONS.'/'.$this->account_id.'/'.$call;
-        }
-
-        // In case of metrics V3 API
-        if((str_contains($call, "google") || str_contains($call, "facebook")) && !str_contains($call, "categories")) {
-            $url = $this->endpoint.'/listings/v'.self::_API_VERSION_METRICS.'/'.$this->account_id.'/'.$call;
-        }
-
-        if($method === 'GET') {
-            if(is_array($parameters) && count($parameters) > 0) {
-                $url .= '?'.http_build_query($parameters);
-            }
-        }
-
-        if(in_array($method, ['POST', 'PUT'])) {
-            if(is_array($parameters) && count($parameters) > 0) {
-                curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($parameters));
-            }
+        if($body !== null) {
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
         }
 
         if($method === 'POST') {
-            curl_setopt($ch, CURLOPT_POST, 1);
+            curl_setopt($ch, CURLOPT_POST, true);
         }
 
         if($method === 'PUT') {
-            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, "PUT");
+            curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PUT');
         }
 
         curl_setopt($ch, CURLOPT_URL, $url);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
         curl_setopt($ch, CURLOPT_TIMEOUT, 20);
 
@@ -222,9 +345,20 @@ class PinMeToAPI {
             };
         }
 
-        curl_close($ch);
+        return [
+            'status' => curl_getinfo($ch, CURLINFO_RESPONSE_CODE),
+            'body' => $result,
+        ];
+    }
 
-        return $result;
+    /**
+     * Get the HTTP status code of the most recent API response
+     *
+     * @return int|null
+     */
+    public function getLastStatusCode(): ?int
+    {
+        return $this->last_status_code;
     }
 
     /**
@@ -240,7 +374,7 @@ class PinMeToAPI {
      */
     public function getLocations(array $parameters = []): bool|string|stdClass
     {
-        return $this->connect('locations', $parameters);
+        return $this->connect($this->locationsUrl().'locations', $parameters);
     }
 
     /**
@@ -252,7 +386,7 @@ class PinMeToAPI {
      */
     public function getLocation(string $store_id): bool|string|stdClass
     {
-        return $this->connect('locations/'.$store_id);
+        return $this->connect($this->locationsUrl().'locations/'.rawurlencode($store_id));
     }
 
     /**
@@ -265,7 +399,7 @@ class PinMeToAPI {
      */
     public function createLocation(array $parameters = [], bool $upsert = false): bool|string|stdClass
     {
-        return $this->connect('locations/'.($upsert ? '?upsert=true' : ''), $parameters, 'POST');
+        return $this->connect($this->locationsUrl().'locations/'.($upsert ? '?upsert=true' : ''), $parameters, 'POST');
     }
 
     /**
@@ -278,7 +412,7 @@ class PinMeToAPI {
      */
     public function updateLocation(string $store_id, array $parameters = []): bool|string|stdClass
     {
-        return $this->connect('locations/'.$store_id, $parameters, 'PUT');
+        return $this->connect($this->locationsUrl().'locations/'.rawurlencode($store_id), $parameters, 'PUT');
     }
 
     /**
@@ -309,7 +443,7 @@ class PinMeToAPI {
             $parameters['fields'] = implode(",", $fields);
         }
 
-        return $this->connect('insights/'.$source.'/'.($store_id !== '' ? $store_id : ''), $parameters);
+        return $this->connect($this->metricsUrl().'insights/'.$source.'/'.rawurlencode($store_id), $parameters);
     }
 
     /**
@@ -328,15 +462,15 @@ class PinMeToAPI {
             'to' => $to_date,
         ];
 
-        return $this->connect('insights/google-keywords/'.($store_id !== '' ? $store_id : ''), $parameters);
+        return $this->connect($this->metricsUrl().'insights/google-keywords/'.rawurlencode($store_id), $parameters);
     }
 
     /**
      * Get the ratings data for all locations or for a specific location
      *
      * @param string $source The data source (`google` or `facebook`))
-     * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM format
-     * @param string $to_date The end date of the calendaristic interval, in the YYYY-MM format
+     * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM-DD format
+     * @param string $to_date The end date of the calendaristic interval, in the YYYY-MM-DD format
      * @param string $store_id (optional) The specific Store ID
      * @return bool|string|stdClass
      * @throws Exception
@@ -352,7 +486,7 @@ class PinMeToAPI {
             'to' => $to_date,
         ];
 
-        return $this->connect('ratings/'.$source.'/'.($store_id !== '' ? $store_id : ''), $parameters);
+        return $this->connect($this->metricsUrl().'ratings/'.$source.'/'.rawurlencode($store_id), $parameters);
     }
 
     /**
@@ -368,6 +502,6 @@ class PinMeToAPI {
             throw new Exception("The provided network name is not valid. Possible values: `".implode('`, `', self::_NETWORKS)."`");
         }
 
-        return $this->connect('categories/'.$network);
+        return $this->connect($this->locationsUrl().'categories/'.$network);
     }
 }
