@@ -1,6 +1,8 @@
 # Changelog
 
-## v0.2.1 - Unreleased
+## v0.2.1 - 2026-12-22
+
+This version was tested with a local mock server, not with a real PinMeTo account. If you find a problem, please [open an issue](https://github.com/liviu-hariton/pinmeto-php-api/issues).
 
 ### Fixed
 * The cached access token is no longer shared between different accounts, credentials or working modes
