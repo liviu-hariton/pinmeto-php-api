@@ -550,6 +550,42 @@ class PinMeToAPI {
     }
 
     /**
+     * Get the metrics data for all locations or for a specific location
+     *
+     * @param string $source The data source (`google`, `facebook` or `apple`)
+     * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM-DD format
+     * @param string $to_date The end date of the calendaristic interval, in the YYYY-MM-DD format
+     * @param string $store_id (optional) The specific Store ID
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getMetrics(string $source, string $from_date, string $to_date, string $store_id = ''): array
+    {
+        self::requireOneOf('source', $source, ['google', 'facebook', 'apple']);
+
+        return $this->call('GET', $this->url('main', 'listings/v4', 'locations', $store_id, 'insights', $source), [
+            'from' => $from_date,
+            'to' => $to_date,
+        ]);
+    }
+
+    /**
+     * Get the Facebook metrics data for all the brand pages
+     *
+     * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM-DD format
+     * @param string $to_date The end date of the calendaristic interval, in the YYYY-MM-DD format
+     * @return array
+     * @throws PinMeToException
+     */
+    public function getBrandPagesMetrics(string $from_date, string $to_date): array
+    {
+        return $this->call('GET', $this->url('main', 'listings/v4', 'brand-pages', 'insights', 'facebook'), [
+            'from' => $from_date,
+            'to' => $to_date,
+        ]);
+    }
+
+    /**
      * Get the Google keywords for all locations or for a specific location
      *
      * @param string $from_date The start date of the calendaristic interval, in the YYYY-MM format
